@@ -1,0 +1,302 @@
+version: '3.8'
+
+services:
+  # ClickHouse - Time-series database for events
+  clickhouse:
+    image: clickhouse/clickhouse-server:23.8
+    container_name: apiron-clickhouse
+    ports:
+      - "8123:8123"  # HTTP interface
+      - "9000:9000"  # Native protocol
+    environment:
+      - CLICKHOUSE_DB=apiron
+      - CLICKHOUSE_USER=apiron
+      - CLICKHOUSE_PASSWORD=apiron_password
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./infrastructure/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    networks:
+      - apiron-network
+
+  # Neo4j - Graph database for service dependencies
+  neo4j:
+    image: neo4j:5.11
+    container_name: apiron-neo4j
+    ports:
+      - "7474:7474"  # HTTP
+      - "7687:7687"  # Bolt
+    environment:
+      - NEO4J_AUTH=neo4j/apiron_password
+      - NEO4J_PLUGINS=apoc
+    volumes:
+      - neo4j_data:/data
+      - ./infrastructure/neo4j/init.cypher:/logs/init.cypher
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:7474"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    networks:
+      - apiron-network
+
+  # Qdrant - Vector database for schema embeddings
+  qdrant:
+    image: qdrant/qdrant:1.7.0
+    container_name: apiron-qdrant
+    ports:
+      - "6333:6333"  # REST API
+      - "6334:6334"  # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:6333/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    networks:
+      - apiron-network
+
+  # Redis - Cache and rate limiting
+  redis:
+    image: redis:7.2-alpine
+    container_name: apiron-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --requirepass apiron_password
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "--pass", "apiron_password", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    networks:
+      - apiron-network
+
+  # Kafka - Message broker for streaming
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: apiron-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      - KAFKA_NODE_ID=1
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT_HOST://localhost:9092,PLAINTEXT://kafka:29092
+      - KAFKA_PROCESS_ROLES=broker,controller
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_LISTENERS=PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT://0.0.0.0:29092
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - CLUSTER_ID=apiron-cluster-id
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - apiron-network
+
+  # Kafka UI - Kafka management UI
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: apiron-kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=apiron
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:29092
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper:2181
+    depends_on:
+      - kafka
+    networks:
+      - apiron-network
+
+  # Zookeeper - Required for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: apiron-zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      - ZOOKEEPER_CLIENT_PORT=2181
+      - ZOOKEEPER_TICK_TIME=2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - apiron-network
+
+  # API Gateway (Rust)
+  api-gateway:
+    build:
+      context: ./apps/api-gateway
+      dockerfile: Dockerfile
+    container_name: apiron-api-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      - RUST_LOG=info
+      - DATABASE_URL=clickhouse://apiron:apiron_password@clickhouse:8123/apiron
+      - NEO4J_URI=neo4j://neo4j:apiron_password@neo4j:7687
+      - REDIS_URL=redis://:apiron_password@redis:6379
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # Ingestion Service (Rust)
+  ingestion-service:
+    build:
+      context: ./apps/ingestion-service
+      dockerfile: Dockerfile
+    container_name: apiron-ingestion-service
+    ports:
+      - "3001:3001"
+    environment:
+      - RUST_LOG=info
+      - KAFKA_BROKERS=kafka:29092
+      - CLICKHOUSE_URL=clickhouse://apiron:apiron_password@clickhouse:8123/apiron
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # Query Service (Rust)
+  query-service:
+    build:
+      context: ./apps/query-service
+      dockerfile: Dockerfile
+    container_name: apiron-query-service
+    ports:
+      - "3002:3002"
+    environment:
+      - RUST_LOG=info
+      - CLICKHOUSE_URL=clickhouse://apiron:apiron_password@clickhouse:8123/apiron
+      - NEO4J_URI=neo4j://neo4j:apiron_password@neo4j:7687
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # AI Service (Python/FastAPI)
+  ai-service:
+    build:
+      context: ./apps/ai-service
+      dockerfile: Dockerfile
+    container_name: apiron-ai-service
+    ports:
+      - "3003:3003"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - QDRANT_URL=http://qdrant:6333
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # Schema Intelligence Service (Python)
+  schema-intelligence:
+    build:
+      context: ./services/schema-intelligence
+      dockerfile: Dockerfile
+    container_name: apiron-schema-intelligence
+    ports:
+      - "3004:3004"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - QDRANT_URL=http://qdrant:6333
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # Mapping Engine (Python)
+  mapping-engine:
+    build:
+      context: ./services/mapping-engine
+      dockerfile: Dockerfile
+    container_name: apiron-mapping-engine
+    ports:
+      - "3005:3005"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - MOCK_DB=${MOCK_DB:-false}
+    networks:
+      - apiron-network
+
+  # Anomaly Detection Service (Python)
+  anomaly-detection:
+    build:
+      context: ./services/anomaly-detection
+      dockerfile: Dockerfile
+    container_name: apiron-anomaly-detection
+    ports:
+      - "3006:3006"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - KAFKA_BROKERS=kafka:29092
+      - CLICKHOUSE_URL=clickhouse://apiron:apiron_password@clickhouse:8123/apiron
+      - MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    networks:
+      - apiron-network
+
+  # Frontend (Next.js)
+  frontend:
+    build:
+      context: ./apps/frontend
+      dockerfile: Dockerfile
+    container_name: apiron-frontend
+    ports:
+      - "3007:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:3000
+      - NEXT_PUBLIC_MOCK_DB=${MOCK_DB:-false}
+    depends_on:
+      - api-gateway
+    networks:
+      - apiron-network
+
+volumes:
+  clickhouse_data:
+  neo4j_data:
+  qdrant_data:
+  redis_data:
+  kafka_data:
+  zookeeper_data:
+
+networks:
+  apiron-network:
+    driver: bridge

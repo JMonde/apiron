@@ -1,0 +1,51 @@
+[package]
+name = "ingestion-service"
+version = "0.1.0"
+edition = "2021"
+description = "APIronAI Ingestion Service - OpenTelemetry traces, logs, and metrics ingestion"
+
+[dependencies]
+# Web framework
+axum = { version = "0.7" }
+tokio = { version = "1", features = ["full"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Kafka
+rdkafka = { version = "0.36", features = ["tokio"] }
+
+# Database
+clickhouse-rs = { version = "1.1", optional = true }
+
+# Logging and tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+thiserror = "1"
+anyhow = "1"
+
+# Configuration
+dotenvy = "0.15"
+
+# UUID
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# OpenTelemetry proto support
+prost = "0.12"
+prost-types = "0.12"
+
+[features]
+default = ["mock"]
+mock = []
+production = ["rdkafka", "clickhouse-rs"]
+
+[dev-dependencies]
+tokio-test = "0.4"

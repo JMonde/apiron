@@ -1,0 +1,23 @@
+{
+  "trace_id": "550e8400-e29b-41d4-a716-446655440001",
+  "span_id": "550e8400-e29b-41d4-a716-446655440002",
+  "service_from": "payment-service",
+  "service_to": "user-service",
+  "endpoint": "/api/v1/users",
+  "method": "GET",
+  "latency_ms": 520,
+  "status_code": 200,
+  "timestamp": "2026-03-19T10:00:00.000Z",
+  "payload": {
+    "request_id": "req-001",
+    "user_id": "user-123"
+  },
+  "tags": {
+    "environment": "production",
+    "version": "1.0.0"
+  },
+  "resource_attrs": {
+    "service.name": "payment-service",
+    "service.version": "1.5.0"
+  }
+}
